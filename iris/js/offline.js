@@ -29,7 +29,7 @@
   }
 
   function swSupported() {
-    return 'serviceWorker' in navigator && location.protocol !== 'file:';
+    return !!navigator.serviceWorker?.controller && location.protocol !== 'file:';
   }
 
   /**
@@ -41,7 +41,7 @@
     handlers = handlers || {};
     const paths = docPaths();
     const total = paths.length;
-    if (total === 0) return { done: 0, failed: 0, total: 0 };
+    if (!swSupported()) return { done: 0, failed: total, total };
 
     let done = 0;
     let failed = 0;
@@ -52,9 +52,8 @@
         if (handlers.shouldContinue && !handlers.shouldContinue()) return;
         const path = paths[next++];
         try {
-          // 直接 fetch：SW 拦截 .md 请求，网络成功即写入 RUNTIME_CACHE
-          const resp = await fetch(path, { cache: 'no-cache' });
-          if (!resp.ok) failed++;
+          const resp = await fetch(path, { cache: 'no-cache', headers: { 'X-MDP-Cache': 'document' } });
+          if (!resp.ok || resp.headers.get('X-MDP-Cached') !== '1') failed++;
         } catch (e) {
           failed++;
         }
@@ -64,7 +63,7 @@
     }
 
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, worker));
-    return { done, failed, total };
+    return { done: done - failed, failed, total };
   }
 
   /** 清空 SW RUNTIME_CACHE 中的文档缓存（sw.js 处理 CLEAR_DOC_CACHE 消息） */

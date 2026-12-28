@@ -222,7 +222,7 @@
         return null;
       }
       file.file = f;
-      file.content = await f.text();
+      file.content = await readAsTextSmart(f);
       file.words = countWords(file.content);
       return file.content;
     } catch (e) {
@@ -244,8 +244,10 @@
     const state = getState();
     const file = state.localFiles.find(f => f.id === id);
     if (!file) return;
+    const markdown = window.MarkdownPreview.markdown;
+    const seq = markdown.beginNavigation();
     const content = await loadEntryContent(file);
-    if (content == null) return;
+    if (content == null || !markdown.isCurrentNavigation(seq) || !state.localFiles.includes(file)) return;
     state.activeLocalFileId = id;
     // 本地文件不写进 URL，刷新后丢失
     state.currentFilePath = '';

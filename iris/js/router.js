@@ -21,8 +21,7 @@
   }
   
   function loadFromHash(hash = null) {
-    const targetHash = hash || window.location.hash;
-    if (!targetHash || targetHash.length < 2) return;
+    const targetHash = hash || window.location.hash || '#/';
 
     // 畸形百分号编码会抛 URIError，回退原始字符串而不是让整次导航中断
     let path;
@@ -146,25 +145,9 @@
     // .txt 纯文本文档也走同一条加载路径
     if (path && /\.(md|txt)$/i.test(path)) {
       const { markdown, fileTree } = window.MarkdownPreview;
-      markdown.loadMarkdownFile(path).then(() => {
-        if (anchor) {
-          // 文档加载完成后滚动到对应标题
-          setTimeout(() => {
-            const target = document.getElementById(anchor);
-            if (target) {
-              target.scrollIntoView({ behavior: 'instant', block: 'start' });
-              if (window.MarkdownPreview.markdown && window.MarkdownPreview.markdown.setActiveIndexById) {
-                window.MarkdownPreview.markdown.setActiveIndexById(anchor);
-              }
-            }
-          }, 200);
-        }
-      }).catch(() => {
-        console.warn('Failed to load document from URL');
-        // 404 反馈：文件不存在 / 拼写错误不再静默停在旧文档
-        renderNotFound(path);
+      markdown.loadMarkdownFile(path, anchor).then(loaded => {
+        if (loaded) fileTree.highlightFileInSidebar(path);
       });
-      fileTree.highlightFileInSidebar(path);
       return;
     }
 
@@ -173,11 +156,8 @@
     if (path) {
       const { markdown, fileTree } = window.MarkdownPreview;
       const mdPath = path + '.md';
-      markdown.loadMarkdownFile(mdPath).then(() => {
-        fileTree.highlightFileInSidebar(mdPath);
-      }).catch(() => {
-        console.warn('Failed to resolve route:', path);
-        renderNotFound(path);
+      markdown.loadMarkdownFile(mdPath).then(loaded => {
+        if (loaded) fileTree.highlightFileInSidebar(mdPath);
       });
     }
   }
@@ -216,6 +196,7 @@
   
   window.MarkdownPreview.router = {
     init: initRouter,
+    renderNotFound,
     updateHash,
     onFileTreeLoaded
   };

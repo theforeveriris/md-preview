@@ -73,7 +73,14 @@
 
   function reqToPromise(request) {
     return new Promise((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result);
+      const transaction = request.transaction;
+      if (transaction && transaction.mode === 'readwrite') {
+        // put 成功后事务仍可能因配额等原因回滚。
+        transaction.oncomplete = () => resolve(request.result);
+        transaction.onabort = () => reject(transaction.error || new Error('存储事务已中止'));
+      } else {
+        request.onsuccess = () => resolve(request.result);
+      }
       request.onerror = () => reject(request.error);
     });
   }

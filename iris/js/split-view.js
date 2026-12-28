@@ -169,51 +169,44 @@
     });
 
     fixImagePaths(bodyEl, path);
-    interceptLinks(bodyEl, path, (target) => renderInto(bodyEl, titleEl, target).catch(showLoadError));
+    interceptLinks(bodyEl, path, target => renderInto(bodyEl, titleEl, target));
     runRenderers(bodyEl, path);
   }
 
-  async function renderInto(bodyEl, titleEl, path) {
-    const resp = await fetch(path, { cache: 'no-cache' });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    const md = await resp.text();
-    renderContent(bodyEl, titleEl, md, {
-      path,
-      fallbackTitle: decodeURIComponent(path.replace(/\.md$/i, '').split('/').pop())
-    });
-  }
-
-  // 本地会话文档：内容在内存，懒加载走 local-docs 的同一读取管道
-  async function renderLocalInto(bodyEl, titleEl, file) {
-    let content = file.content;
-    if (content == null) {
-      const localDocs = window.MarkdownPreview.localDocs;
-      if (localDocs && typeof localDocs.getFileContent === 'function') {
-        content = await localDocs.getFileContent(file.id);
+  const paneLoads = new WeakMap();
+  async function renderInto(bodyEl, titleEl, source) {
+    const token = {};
+    paneLoads.set(bodyEl, token);
+    try {
+      const path = typeof source === 'string' ? source : '';
+      let content;
+      if (path) {
+        const resp = await fetch(path, { cache: 'no-cache' });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        content = await resp.text();
+      } else {
+        content = source.content ?? await window.MarkdownPreview.localDocs.getFileContent(source.id);
+        if (content == null) throw new Error('local content unavailable');
       }
+      if (paneLoads.get(bodyEl) !== token) return;
+      const name = path ? decodeURIComponent(path.split('/').pop()) : source.name;
+      renderContent(bodyEl, titleEl, content, { path, fallbackTitle: name.replace(/\.md$/i, '') });
+    } catch (e) {
+      if (paneLoads.get(bodyEl) === token) showLoadError(bodyEl, e);
     }
-    if (content == null) throw new Error('local content unavailable');
-    renderContent(bodyEl, titleEl, content, {
-      path: '',
-      fallbackTitle: file.name.replace(/\.md$/i, '')
-    });
   }
 
   function renderRightEntry() {
     if (!rightEntry) return false;
-    if (rightEntry.kind === 'local') {
-      renderLocalInto(rightBody, rightTitle, { id: rightEntry.id, name: rightEntry.name }).catch(showLoadError);
-    } else {
-      renderInto(rightBody, rightTitle, rightEntry.path).catch(showLoadError);
-    }
+    renderInto(rightBody, rightTitle, rightEntry.kind === 'local' ? rightEntry : rightEntry.path);
     return true;
   }
 
-  function showLoadError(e) {
+  function showLoadError(bodyEl, e) {
     console.warn('[split-view] 文档加载失败:', e);
     const mdRender = window.MarkdownPreview.mdRender;
-    rightBody.innerHTML = `<p style="color:var(--color-text-muted)">${esc(t('split.loadFailed', '文档加载失败，请重试'))}</p>`;
-    if (mdRender) mdRender.highlightCodeBlocks(rightBody);
+    bodyEl.innerHTML = `<p style="color:var(--color-text-muted)">${esc(t('split.loadFailed', '文档加载失败，请重试'))}</p>`;
+    if (mdRender) mdRender.highlightCodeBlocks(bodyEl);
   }
 
   // ============== 右栏文档选择器 ==============
@@ -295,10 +288,9 @@
 
     if (localDoc) {
       // 本地会话文档：从内存渲染，无需站点路径
-      renderLocalInto(leftBody, leftTitle, { id: '', name: localDoc.name || 'document.md', content: localDoc.content })
-        .catch(showLoadError);
+      renderInto(leftBody, leftTitle, { name: localDoc.name || 'document.md', content: localDoc.content });
     } else {
-      renderInto(leftBody, leftTitle, currentPath).catch(showLoadError);
+      renderInto(leftBody, leftTitle, currentPath);
     }
 
     if (!renderRightEntry()) {
@@ -332,6 +324,8 @@
       plugins.dispose(leftBody);
       plugins.dispose(rightBody);
     }
+    paneLoads.delete(leftBody);
+    paneLoads.delete(rightBody);
     leftBody.innerHTML = '';
     rightBody.innerHTML = '';
     closePicker();

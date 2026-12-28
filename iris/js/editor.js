@@ -1136,7 +1136,7 @@
   let activeTabId = null;
   let tabCounter = 0;
   let isSwitching = false;
-  let pendingTab = null;
+  let tabQueue = Promise.resolve();
 
   function genTabId() {
     tabCounter++;
@@ -1203,12 +1203,24 @@
     if (active) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
-  function persistTabMeta() {
-    if (!useIndexedDB || !storage) return;
-    try {
-      storage.setMeta('tabOrder', tabs.map(t => ({ id: t.id, title: t.title })));
-      storage.setMeta('activeTab', activeTabId);
-    } catch (e) { /* ignore */ }
+  function persistTabMeta(syncBackup = false) {
+    const order = tabs.map(({ id, title }) => ({ id, title }));
+    if (!useIndexedDB || syncBackup) {
+      try { localStorage.setItem(STORAGE_KEY + ':tabs', JSON.stringify({ order, activeTabId })); }
+      catch (e) { showToast('无法保存标签列表，请导出文档'); }
+      if (!useIndexedDB) return;
+    }
+    const active = activeTabId;
+    Promise.all([storage.setMeta('tabOrder', order), storage.setMeta('activeTab', active)])
+      .then(() => {
+        if (syncBackup) return;
+        try {
+          const key = STORAGE_KEY + ':tabs';
+          const backup = JSON.parse(localStorage.getItem(key));
+          if (backup?.order.every(t => order.some(tab => tab.id === t.id))) localStorage.removeItem(key);
+        } catch (e) { /* 可选备份 */ }
+      })
+      .catch(() => showToast('无法保存标签列表，请导出文档'));
   }
 
   function serializeNotebook() {
@@ -1229,7 +1241,7 @@
 
   function autosaveLocalStorage(data) {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      localStorage.setItem(STORAGE_KEY + ':' + data.id, JSON.stringify(data));
       return true;
     } catch (e) {
       return false;
@@ -1291,19 +1303,20 @@
   }
 
   async function autosave() {
-    if (restoreDepth > 0) {
+    if (restoreDepth > 0 || isSwitching || !activeTabId) {
       scheduleAutosave();
       return;
     }
     const savedTabId = activeTabId;
     const savedRevision = tabRevisions.get(savedTabId) || 0;
     refreshActiveTabTitle();
+    persistTabMeta();
     const data = serializeNotebook();
     if (useIndexedDB) {
       try {
-        await storage.saveNotebook(data);
+        await writeNotebook(data);
         markSaved(savedTabId, savedRevision);
-        if (versionSnapshots) versionSnapshots.maybeAutoSnapshot();
+        if (versionSnapshots && savedTabId === activeTabId) versionSnapshots.maybeAutoSnapshot();
       } catch (e) {
         if (autosaveLocalStorage(data)) {
           markSaved(savedTabId, savedRevision);
@@ -1328,15 +1341,9 @@
     }
   }
 
-  async function restoreFromData(data, opts) {
-    opts = opts || {};
+  async function restoreFromData(data) {
     const list = (data && Array.isArray(data.cells)) ? data.cells : [];
     const md = mergeCellContents(list);
-    // 启动恢复：用户已经开始输入的文档不被历史记录覆盖
-    if (opts.guardUserInput) {
-      const current = cells[0] ? cells[0].textarea.value : '';
-      if (current.trim()) return false;
-    }
     restoreDepth++;
     try {
       if (!cells[0]) createCell();
@@ -1352,89 +1359,104 @@
     return list.length > 0;
   }
 
-  async function saveCurrentTabToStorage() {
-    if (!useIndexedDB) return;
-    const data = serializeNotebook();
-    try { await storage.saveNotebook(data); } catch (e) { /* ignore */ }
+  async function readNotebook(id) {
+    const stored = useIndexedDB ? await storage.loadNotebook(id) : null;
+    const backup = readLocalStorageBackup(id);
+    return backup && (!stored || backup.saved > (stored.saved || '')) ? backup : stored;
   }
 
-  async function activateTab(id, opts) {
-    opts = opts || {};
-    const tab = getTabById(id);
-    if (!tab) return;
-    if (isSwitching) { pendingTab = { id, opts }; return; }
-    isSwitching = true;
-    try {
-      if (activeTabId && activeTabId !== id) {
-        refreshActiveTabTitle();
-        try { await saveCurrentTabToStorage(); } catch (e) { /* ignore */ }
+  async function writeNotebook(data) {
+    if (useIndexedDB) {
+      await storage.saveNotebook(data);
+      try {
+        const key = STORAGE_KEY + ':' + data.id;
+        const backup = JSON.parse(localStorage.getItem(key));
+        if (backup && backup.saved <= data.saved) localStorage.removeItem(key);
+      } catch (e) { /* 可选备份 */ }
+    } else if (!autosaveLocalStorage(data)) throw new Error('草稿写入失败');
+    const tab = getTabById(data.id);
+    if (tab) delete tab.unpersisted;
+  }
+
+  function queueTabChange(action) {
+    tabQueue = tabQueue.then(async () => {
+      isSwitching = true;
+      clearTimeout(saveTimer);
+      try {
+        return await action();
+      } catch (e) {
+        console.warn('[editor] 标签操作失败', e);
+        showToast('标签读写失败，请重试或导出当前文档');
+        return null;
+      } finally {
+        isSwitching = false;
+        if (isUnsaved) scheduleAutosave();
       }
-      NOTEBOOK_ID = id;
-      activeTabId = id;
-      let data = opts.initData || null;
-      if (!data && useIndexedDB) {
-        try { data = await storage.loadNotebook(id); } catch (e) { data = null; }
-      }
-      await restoreFromData(data || { cells: [] });
-      isUnsaved = false;
-      markSaved();
+    });
+    return tabQueue;
+  }
+
+  async function activateTab(id, newTab, initData) {
+    if (activeTabId === id || (!newTab && !getTabById(id))) return;
+    const data = newTab ? {
+      ...initData, id, saved: new Date().toISOString(),
+      cells: initData?.cells || [{ type: 'markdown', content: '' }]
+    } : await readNotebook(id);
+    if (!Array.isArray(data?.cells)) throw new Error('未找到标签正文');
+    // 等待期间保持原 ID 与编辑器内容配对；若又输入则放弃切换。
+    const revision = tabRevisions.get(activeTabId);
+    if (activeTabId && (isUnsaved || getTabById(activeTabId)?.unpersisted)) {
       refreshActiveTabTitle();
-      renderTabs();
-      persistTabMeta();
-    } finally {
-      isSwitching = false;
-      if (pendingTab && pendingTab.id !== activeTabId) {
-        const next = pendingTab;
-        pendingTab = null;
-        activateTab(next.id, next.opts);
-      } else {
-        pendingTab = null;
-      }
+      await writeNotebook(serializeNotebook());
     }
-  }
-
-  async function switchTab(id) {
-    if (id === activeTabId) return;
-    await activateTab(id);
-  }
-
-  async function createTab(opts) {
-    opts = opts || {};
-    if (!opts.skipSaveCurrent && activeTabId && tabs.length > 0) {
-      try { await saveCurrentTabToStorage(); } catch (e) { /* ignore */ }
-    }
-    const id = opts.id || genTabId();
-    const tab = { id, title: opts.title || defaultTabTitle(tabs.length + 1), unsaved: false };
-    tabs.push(tab);
-    if (!opts.skipSwitch) {
-      await activateTab(tab.id, { initData: opts.initData || null });
-    }
+    if (newTab) await writeNotebook(data);
+    if (revision !== tabRevisions.get(activeTabId)) throw new Error('切换期间文档已更新');
+    clearTimeout(saveTimer);
+    if (activeTabId) markSaved();
+    if (newTab) tabs.push(newTab);
+    activeTabId = NOTEBOOK_ID = id;
+    await restoreFromData(data);
+    markSaved();
+    refreshActiveTabTitle();
+    renderTabs();
     persistTabMeta();
+  }
+
+  function switchTab(id) {
+    return queueTabChange(() => activateTab(id));
+  }
+
+  async function addTab(opts = {}) {
+    const tab = { id: genTabId(), title: opts.title || defaultTabTitle(tabs.length + 1), unsaved: false };
+    await activateTab(tab.id, tab, opts.initData);
     return tab;
   }
 
-  async function closeTab(id) {
+  function createTab(opts) {
+    return queueTabChange(() => addTab(opts));
+  }
+
+  function closeTab(id) {
+    return queueTabChange(() => removeTab(id));
+  }
+
+  async function removeTab(id) {
     const idx = tabs.findIndex(t => t.id === id);
     if (idx === -1) return;
     const tab = tabs[idx];
-    const cell = getActiveCell();
-    if (id === activeTabId && tab.unsaved && cell && cell.textarea.value.trim()) {
-      if (!confirm(`「${tab.title}」还有未保存的修改，关闭后仍会保留在浏览器缓存中。确定关闭标签吗？`)) {
-        return;
-      }
+    if (!confirm(`关闭将删除「${tab.title}」的本地草稿和未保存的修改。确定关闭吗？`)) return;
+    if (activeTabId === id) {
+      if (tabs.length === 1) await addTab();
+      else await activateTab((tabs[idx + 1] || tabs[idx - 1]).id);
     }
+    if (useIndexedDB) await storage.deleteNotebook(id);
+    try {
+      localStorage.removeItem(STORAGE_KEY + ':' + id);
+      if (readLocalStorageBackup()?.id === id) localStorage.removeItem(STORAGE_KEY);
+    } catch (e) { if (!useIndexedDB) throw e; }
     tabs.splice(idx, 1);
-    if (useIndexedDB) {
-      try { await storage.deleteNotebook(id); } catch (e) { /* ignore */ }
-    }
-    if (tabs.length === 0) {
-      await createTab({ skipSaveCurrent: true });
-    } else if (activeTabId === id) {
-      activeTabId = null;
-      await activateTab(tabs[Math.min(idx, tabs.length - 1)].id);
-    } else {
-      renderTabs();
-    }
+    tabRevisions.delete(id);
+    renderTabs();
     persistTabMeta();
     showToast(editorT('editor.tabClosed', '已关闭「{t}」').replace('{t}', tab.title));
   }
@@ -1458,12 +1480,27 @@
     }
   });
 
-  function readLocalStorageBackup() {
+  function ensureInitialTab() {
+    if (activeTabId) return;
+    activeTabId = NOTEBOOK_ID = genTabId();
+    tabs.push({ id: activeTabId, title: defaultTabTitle(tabs.length + 1), unsaved: false, unpersisted: true });
+    renderTabs();
+    if (hadBootInput()) markUnsaved();
+  }
+
+  function readLocalStorageBackup(id) {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return null;
-      const data = JSON.parse(raw);
-      return (data && Array.isArray(data.cells)) ? data : null;
+      const keys = id ? [STORAGE_KEY + ':' + id, STORAGE_KEY] : [STORAGE_KEY];
+      let newest = null;
+      for (const key of keys) {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        let data;
+        try { data = JSON.parse(raw); } catch (e) { continue; }
+        if (!Array.isArray(data?.cells) || (id && (data.id || 'autosave') !== id)) continue;
+        if (!newest || data.saved > newest.saved) newest = data;
+      }
+      return newest;
     } catch (e) {
       return null;
     }
@@ -1488,39 +1525,41 @@
 
   async function loadAutosave() {
     try {
+      let tabOrder, savedActive;
       if (useIndexedDB) {
-        let tabOrder = null;
-        let savedActive = null;
         try {
           tabOrder = await storage.getMeta('tabOrder');
           savedActive = await storage.getMeta('activeTab');
-        } catch (e) { /* ignore */ }
+        } catch (e) { useIndexedDB = false; }
+      }
+      let meta;
+      try { meta = JSON.parse(localStorage.getItem(STORAGE_KEY + ':tabs')); } catch (e) { /* 可选备份 */ }
+      if (Array.isArray(meta?.order)) {
+        const order = Array.isArray(tabOrder) ? tabOrder : [];
+        const pending = meta.order.filter(t => !order.some(old => old.id === t.id) && readLocalStorageBackup(t.id));
+        tabOrder = order.concat(pending);
+        if (!savedActive || pending.some(t => t.id === meta.activeTabId)) savedActive = meta.activeTabId;
+      }
 
-        if (Array.isArray(tabOrder) && tabOrder.length) {
-          const valid = [];
-          for (const t of tabOrder) {
-            try {
-              const d = await storage.loadNotebook(t.id);
-              if (d) valid.push({ id: t.id, title: t.title || defaultTabTitle(valid.length + 1), unsaved: false });
-            } catch (e) { /* ignore */ }
-          }
-          if (valid.length) {
-            tabs = valid;
-            const target = valid.find(t => t.id === savedActive) ? savedActive : valid[0].id;
-            activeTabId = target;
-            NOTEBOOK_ID = target;
-            renderTabs();
-            const data = await storage.loadNotebook(target);
-            // 恢复前用户已经输入：不覆盖（restoreFromData 内部拦截），并保持未保存状态
-            const blocked = hadBootInput();
-            await restoreFromData(data || { cells: [] }, { guardUserInput: true });
-            if (blocked) markUnsaved(); else markSaved();
-            refreshActiveTabTitle();
-            persistTabMeta();
-            return !blocked && !!(data && Array.isArray(data.cells) && data.cells.length);
-          }
+      if (Array.isArray(tabOrder) && tabOrder.length) {
+        tabs = tabOrder.map(({ id, title }, i) => ({ id, title: title || defaultTabTitle(i + 1), unsaved: false }));
+        renderTabs();
+        if (hadBootInput()) return false;
+        for (const tab of [getTabById(savedActive), ...tabs.filter(t => t.id !== savedActive)].filter(Boolean)) {
+          const data = await readNotebook(tab.id);
+          if (!Array.isArray(data?.cells)) continue;
+          if (hadBootInput()) return false;
+          activeTabId = NOTEBOOK_ID = tab.id;
+          await restoreFromData(data);
+          markSaved();
+          refreshActiveTabTitle();
+          if (meta && useIndexedDB) persistTabMeta();
+          return true;
         }
+        return false;
+      }
 
+      if (useIndexedDB) {
         // 旧版本：无 tabOrder 但有 autosave 笔记本 / localStorage 旧键
         let legacy = null;
         try { legacy = await storage.loadNotebook('autosave'); } catch (e) { legacy = null; }
@@ -1531,29 +1570,29 @@
         if (backup && (!legacy || (backup.saved || '') > (legacy.saved || ''))) legacy = backup;
         if (legacy) {
           tabs = [{ id: legacy.id || 'autosave', title: deriveTabTitleFromData(legacy) || defaultTabTitle(1), unsaved: false }];
+          if (hadBootInput()) return false;
           activeTabId = tabs[0].id;
           NOTEBOOK_ID = activeTabId;
           renderTabs();
-          const blocked = hadBootInput();
-          await restoreFromData(legacy, { guardUserInput: true });
-          if (blocked) markUnsaved(); else markSaved();
+          await restoreFromData(legacy);
+          markSaved();
           persistTabMeta();
-          return !blocked;
+          return true;
         }
         return false;
       }
 
-      // IndexedDB 不可用：localStorage 单文档兜底
+      // 兼容旧的单文档备份
       const data = readLocalStorageBackup();
       if (data) {
-        tabs = [{ id: 'autosave', title: deriveTabTitleFromData(data) || defaultTabTitle(1), unsaved: false }];
-        activeTabId = 'autosave';
-        NOTEBOOK_ID = 'autosave';
+        tabs = [{ id: data.id || 'autosave', title: deriveTabTitleFromData(data) || defaultTabTitle(1), unsaved: false }];
+        if (hadBootInput()) return false;
+        activeTabId = NOTEBOOK_ID = tabs[0].id;
+        persistTabMeta();
         renderTabs();
-        const blocked = hadBootInput();
-        await restoreFromData(data, { guardUserInput: true });
-        if (blocked) markUnsaved(); else markSaved();
-        return !blocked;
+        await restoreFromData(data);
+        markSaved();
+        return true;
       }
       return false;
     } catch (e) {
@@ -1564,14 +1603,11 @@
 
   window.addEventListener('beforeunload', () => {
     if (restoreDepth > 0) return;
-    if (isUnsaved) {
+    if (isUnsaved && activeTabId) {
       const data = serializeNotebook();
-      if (useIndexedDB) {
-        try { storage.saveNotebook(data); } catch (e) { /* ignore */ }
-        try { storage.setMeta('tabOrder', tabs.map(t => ({ id: t.id, title: t.title }))); } catch (e) { /* ignore */ }
-        try { storage.setMeta('activeTab', activeTabId); } catch (e) { /* ignore */ }
-      }
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch (e) { /* ignore */ }
+      autosaveLocalStorage(data);
+      if (useIndexedDB) storage.saveNotebook(data).catch(() => {});
+      persistTabMeta(true);
     }
   });
 
@@ -1777,7 +1813,7 @@
 
   // 模板脚手架：命令面板 / 「导入」菜单「从模板新建」经此建新标签
   window.MarkdownPreview.editorCreateTab = (initData, title) => {
-    return createTab({ initData, title, skipSaveCurrent: true });
+    return createTab({ initData, title });
   };
   registerMenuAction('new-from-template', () => {
     window.MarkdownPreview.docTemplates?.openPicker?.();
@@ -1824,8 +1860,8 @@
     const pendingDoc = window.MarkdownPreview.editorPendingContent;
     if (pendingDoc) {
       window.MarkdownPreview.editorPendingContent = null;
-      createTab({ initData: pendingDoc.initData, title: pendingDoc.title, skipSaveCurrent: true })
-        .then(tab => { if (pendingDoc.repoPath) editorRepoPaths.set(tab.id, pendingDoc.repoPath); });
+      createTab({ initData: pendingDoc.initData, title: pendingDoc.title })
+        .then(tab => { if (tab && pendingDoc.repoPath) editorRepoPaths.set(tab.id, pendingDoc.repoPath); });
     }
   }
 
@@ -1838,16 +1874,14 @@
   } catch (e) { /* ignore */ }
   setEditorMode(bootMode, { silent: true });
 
-  loadAutosave().then(restored => {
-    consumePendingEditorJobs();
+  tabQueue = loadAutosave().then(restored => {
     if (restored) {
       showToast(editorT('editor.sessionRestored', '已恢复上次会话'));
-    } else if (tabs.length === 0) {
-      return createTab({ skipSaveCurrent: true });
-    }
+    } else ensureInitialTab();
+    consumePendingEditorJobs();
   }).catch(e => {
     console.warn('[autosave] 恢复失败:', e);
-    if (tabs.length === 0) createTab({ skipSaveCurrent: true }).catch(() => {});
+    if (tabs.length === 0) createTab();
   });
 
   } // end initEditor()

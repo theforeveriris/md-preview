@@ -257,6 +257,7 @@
           const title = path.split('/').pop().replace(/\.md$/i, '');
           if (window.MarkdownPreview.editorCreateTab) {
             const tab = await window.MarkdownPreview.editorCreateTab(initData, title);
+            if (!tab) return;
             const map = window.MarkdownPreview.editorRepoPaths =
               window.MarkdownPreview.editorRepoPaths || new Map();
             map.set(tab.id, path);

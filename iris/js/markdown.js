@@ -72,13 +72,13 @@
   // state/DOM。每次进入递增令牌，await 返回后比对，过期请求静默放弃
   let loadSeq = 0;
 
-  async function loadMarkdownFile(path) {
+  async function loadMarkdownFile(path, anchor = '') {
     const seq = ++loadSeq;
     try {
       // 立即更新 URL，提供即时反馈
       const { router } = window.MarkdownPreview;
       if (router && router.updateHash) {
-        router.updateHash(path);
+        router.updateHash(path + (anchor ? '#' + anchor : ''));
       }
 
       resetReadingProgress();
@@ -93,6 +93,13 @@
           window.MarkdownPreview.debug.incrementApiCalls();
         }
 
+        if (response.status === 404 && router?.renderNotFound) {
+          state.currentFilePath = '';
+          updateEditButton('');
+          router.renderNotFound(path);
+          window.MarkdownPreview.ui.updateProgress(0);
+          return false;
+        }
         if (!response.ok) {
           throw new Error('Failed to load markdown file');
         }
@@ -112,6 +119,15 @@
       updateBreadcrumbs(path);
       setupHeadingNavigation();
       notifyDocRendered(path);
+      if (anchor) setTimeout(() => {
+        if (seq !== loadSeq) return;
+        const target = document.getElementById(anchor);
+        if (target) {
+          target.scrollIntoView({ behavior: 'instant', block: 'start' });
+          setActiveIndexById(anchor);
+        }
+      }, 200);
+      return true;
     } catch (error) {
       // 旧请求失败时也已过期：不能把用户刚打开的新文档替换成错误页
       if (seq !== loadSeq) return;
@@ -672,17 +688,7 @@
 
       link.addEventListener('click', (e) => {
         e.preventDefault();
-        loadMarkdownFile(targetPath).then(() => {
-          if (anchor) {
-            const anchorId = anchor.substring(1);
-            setTimeout(() => {
-              const target = document.getElementById(anchorId);
-              if (target) {
-                target.scrollIntoView({ behavior: 'instant', block: 'start' });
-              }
-            }, 200);
-          }
-        });
+        loadMarkdownFile(targetPath, anchor.slice(1));
         window.MarkdownPreview.fileTree.highlightFileInSidebar(targetPath);
       });
     });
@@ -825,6 +831,7 @@
     rootCrumb.style.cursor = 'pointer';
     rootCrumb.style.color = 'var(--color-accent-purple-deep)';
     rootCrumb.addEventListener('click', () => {
+      ++loadSeq;
       dom.markdownContent.innerHTML = `<div class="welcome-state"><p class="welcome-text">${t('md.welcome', '选择一个文件开始阅读')}</p></div>`;
       state.currentFilePath = '';
       window.history.replaceState(null, '', window.location.pathname);
@@ -1319,6 +1326,8 @@
   }
 
   window.MarkdownPreview.markdown = {
+    beginNavigation: () => ++loadSeq,
+    isCurrentNavigation: seq => seq === loadSeq,
     loadMarkdownFile,
     renderMarkdown,
     // 渲染虚拟文档（标签聚合页等站内合成内容）：保留当前 hash（#/tag/x 可分享），
@@ -1345,6 +1354,7 @@
         return mdRender.ensurePurify()
           .then(() => doRender((html) => DOMPurify.sanitize(html)))
           .catch(e => {
+            if (seq !== loadSeq) return;
             console.error('[Markdown] sanitize failed for virtual doc:', e);
             dom.markdownContent.innerHTML = `<div class="welcome-state welcome-error"><p class="welcome-text">${t('md.loadFailed', '无法加载文件')}</p></div>`;
           });
@@ -1382,6 +1392,7 @@
           });
         })
         .catch(e => {
+          if (seq !== loadSeq) return;
           console.error('[Markdown] sanitize failed, refusing to render untrusted content:', e);
           // 不能只写控制台：用户看到的是「什么都没发生」
           dom.markdownContent.innerHTML = `<div class="welcome-state welcome-error"><p class="welcome-text">${t('md.loadFailed', '无法加载文件')}</p></div>`;

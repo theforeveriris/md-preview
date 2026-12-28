@@ -161,9 +161,72 @@ async function run() {
 
   console.log('=== 多标签页：editor.js 中关键函数已定义 ===');
   const editorCode = fs.readFileSync(path.join(ROOT, 'iris/js/editor.js'), 'utf8');
-  assert('createTab 函数', /async function createTab/.test(editorCode));
-  assert('switchTab 函数', /async function switchTab/.test(editorCode));
-  assert('closeTab 函数', /async function closeTab/.test(editorCode));
+  // 执行实际标签逻辑，模拟编辑器控件和存储异常，不复制切换算法。
+  const section = (start, end) => {
+    const from = editorCode.indexOf(start);
+    const to = editorCode.indexOf(end, from);
+    if (from < 0 || to < 0) throw new Error('缺少测试入口：' + start);
+    return editorCode.slice(from, to);
+  };
+  const session = window.eval(`(() => {
+    const cells = [{ textarea: {value:''} }], statusSave = null, versionSnapshots = null;
+    const editorMode = '', findReplace = null, showToast = () => {}, updateStatusbar = () => {};
+    const editorT = (_, text) => text, setDocContent = text => cells[0].textarea.value = text;
+    let restoreDepth = 0, accepted = false;
+    const confirm = () => accepted;
+    const console = {warn() {}};
+    ${section('function mergeCellContents(', 'function updateLineNumbers(')}
+    ${section('const STORAGE_KEY =', 'tabNewBtn?.addEventListener')}
+    ${section('function ensureInitialTab(', "window.addEventListener('beforeunload'")}
+    return {ensureInitialTab, createTab, closeTab, switchTab, autosave, loadAutosave, autosaveLocalStorage,
+      accept() { accepted = true; }, fallback() { useIndexedDB = false; },
+      type(text) { setDocContent(text); markUnsaved(); },
+      text: () => cells[0].textarea.value, active: () => activeTabId};
+  })()`);
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  session.ensureInitialTab();
+  const a = { id: session.active() };
+  session.ensureInitialTab();
+  assert('初始化时只创建一个活动标签', !!a.id && session.active() === a.id && window.document.querySelectorAll('#tabList .tab-item').length === 1);
+  session.type('alpha');
+  const b = await session.createTab({initData:{cells:[{content:'beta'}]}});
+  assert('模板创建即落盘', memStore.get(b.id).cells[0].content === 'beta');
+  const read = fakeStorage.loadNotebook, save = fakeStorage.saveNotebook;
+  fakeStorage.loadNotebook = async () => { throw Error('read'); };
+  await session.switchTab(a.id);
+  assert('读失败保留原页', session.active() === b.id && session.text() === 'beta');
+  fakeStorage.loadNotebook = read;
+  session.type('beta2');
+  fakeStorage.saveNotebook = async () => { throw Error('quota'); };
+  await session.switchTab(a.id);
+  assert('写失败保留编辑内容', session.active() === b.id && session.text() === 'beta2');
+  fakeStorage.saveNotebook = save;
+  let release;
+  const waiting = new Promise(resolve => {
+    fakeStorage.loadNotebook = id => new Promise(done => { release = () => done(read(id)); resolve(); });
+  });
+  const switching = session.switchTab(a.id);
+  await waiting;
+  await session.autosave();
+  release();
+  await switching;
+  fakeStorage.loadNotebook = read;
+  assert('延迟读取时自动保存不会串写', session.text() === 'alpha' && memStore.get(a.id).cells[0].content === 'alpha' && memStore.get(b.id).cells[0].content === 'beta2');
+  await session.closeTab(b.id);
+  assert('取消关闭保留草稿', memStore.has(b.id));
+  session.accept();
+  await session.closeTab(b.id);
+  assert('确认关闭删除指定草稿', !memStore.has(b.id) && memStore.has(a.id));
+  session.autosaveLocalStorage({id:a.id, saved:'2099-01-01', cells:[{content:'recovered'}]});
+  session.type('');
+  await session.loadAutosave();
+  assert('恢复较新的同标签备份', session.text() === 'recovered');
+  session.fallback();
+  session.type('local A');
+  await session.createTab();
+  session.type('local B');
+  await session.switchTab(a.id);
+  assert('后备存储分标签读写', session.text() === 'local A');
   assert('activateTab 函数', /async function activateTab/.test(editorCode));
   assert('renderTabs 函数', /function renderTabs/.test(editorCode));
   assert('persistTabMeta 函数', /function persistTabMeta/.test(editorCode));
@@ -200,8 +263,6 @@ async function run() {
   assert('loadAutosave 多 tab 模式',
     /getMeta\('tabOrder'\)/.test(editorCode) && /storage\.loadNotebook/.test(editorCode));
 
-  console.log('=== 多标签页：初始化逻辑 ===');
-  assert('初始化时无 tab 则创建', /createTab\(\{ skipSaveCurrent: true \}\)/.test(editorCode));
 
   console.log('');
   console.log(`============================`);

@@ -120,7 +120,7 @@ self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys().then(keys => {
       return Promise.all(
-        keys.filter(key => key !== CACHE_NAME && key !== RUNTIME_CACHE)
+        keys.filter(key => /^md-preview-(runtime-)?v\d/.test(key) && key !== CACHE_NAME && key !== RUNTIME_CACHE)
           .map(key => {
             console.log('[SW] Deleting old cache:', key);
             return caches.delete(key);
@@ -138,7 +138,7 @@ const RUNTIME_CACHE_MAX_ENTRIES = 300;
 async function trimRuntimeCache() {
   try {
     const cache = await caches.open(RUNTIME_CACHE);
-    const keys = await cache.keys();
+    const keys = (await cache.keys()).filter(req => isMediaAsset(new URL(req.url)));
     if (keys.length <= RUNTIME_CACHE_MAX_ENTRIES) return;
     const excess = keys.length - Math.floor(RUNTIME_CACHE_MAX_ENTRIES / 2);
     for (let i = 0; i < excess; i++) await cache.delete(keys[i]);
@@ -160,7 +160,7 @@ function isMediaAsset(url) {
 }
 
 function isMarkdownDoc(url) {
-  return url.pathname.endsWith('.md');
+  return /\.(md|markdown|txt)$/i.test(url.pathname);
 }
 
 // 样式化离线兜底页：导航/文档请求失败时不再给一行纯文本
@@ -214,6 +214,18 @@ self.addEventListener('fetch', event => {
   }
 
   if (url.origin !== location.origin) return;
+
+  // 全量下载只在实际写入后确认，旧 SW 返回普通文档时页面不会误报成功。
+  if (request.headers.get('X-MDP-Cache') === 'document' && isMarkdownDoc(url)) {
+    event.respondWith((async () => {
+      const response = await fetch(request.url, { cache: 'no-cache' });
+      if (!response.ok) return response;
+      const cache = await caches.open(RUNTIME_CACHE);
+      await cache.put(request.url, response);
+      return new Response(null, { status: 204, headers: { 'X-MDP-Cached': '1' } });
+    })().catch(() => new Response(null, { status: 503 })));
+    return;
+  }
 
   // 代码 / 入口 / 数据：网络优先（强制绕过 HTTP 缓存校验），失败回退缓存。
   // 这是防止「用户长期停留在旧版脚本」的关键：stale-while-revalidate 会让
@@ -303,7 +315,7 @@ self.addEventListener('message', event => {
     event.waitUntil(
       caches.open(RUNTIME_CACHE).then(cache =>
         cache.keys().then(keys =>
-          Promise.all(keys.filter(req => new URL(req.url).pathname.endsWith('.md'))
+          Promise.all(keys.filter(req => isMarkdownDoc(new URL(req.url)))
             .map(req => cache.delete(req)))
         )
       )
